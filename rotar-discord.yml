@@ -1,0 +1,74 @@
+name: Rotar Enlace de Discord (30 min)
+
+on:
+  schedule:
+    # Minutos 7 y 37 en vez de 0 y 30: GitHub retrasa o salta más las ejecuciones en horas "redondas"
+    - cron: '7,37 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# Evita que dos ejecuciones se pisen al hacer push
+concurrency:
+  group: rotar-invite
+  cancel-in-progress: false
+
+jobs:
+  crear-invitacion:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generar nueva invitacion en Discord
+        env:
+          BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+          CHANNEL_ID: "1568432339363696842"
+        run: |
+          set -uo pipefail
+
+          if [ -z "${BOT_TOKEN:-}" ]; then
+            echo "::error::El secreto DISCORD_BOT_TOKEN no existe o está vacío"
+            exit 1
+          fi
+
+          RESP="$RUNNER_TEMP/respuesta.json"
+          HTTP=$(curl -sS -o "$RESP" -w '%{http_code}' -X POST \
+            "https://discord.com/api/v10/channels/${CHANNEL_ID}/invites" \
+            -H "Authorization: Bot ${BOT_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -H "User-Agent: DiscordBot (https://github.com, 1.0)" \
+            -d '{"max_age": 7200, "max_uses": 0, "unique": true}') || HTTP="000"
+
+          echo "Discord respondió HTTP $HTTP"
+          CODE=$(jq -r '.code // empty' "$RESP" 2>/dev/null || true)
+
+          if [ "$HTTP" != "200" ] || [ -z "$CODE" ]; then
+            echo "::error::No se pudo crear la invitación (HTTP $HTTP). Respuesta:"
+            head -c 1500 "$RESP" 2>/dev/null; echo
+            exit 1
+          fi
+
+          # El enlace dura 2 h aunque se rote cada 30 min: si GitHub retrasa
+          # o salta una ejecución, el enlace publicado sigue funcionando.
+          jq -n \
+            --arg url "https://discord.gg/${CODE}" \
+            --arg updated "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg expires "$(date -u -d '+2 hours' +%Y-%m-%dT%H:%M:%SZ)" \
+            '{url: $url, expires_in_minutes: 120, updated_at: $updated, expires_at: $expires}' \
+            > discord-invite.json
+
+          cat discord-invite.json
+
+      - name: Guardar enlace en la web
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add discord-invite.json
+          if git diff --staged --quiet; then
+            echo "Sin cambios"
+            exit 0
+          fi
+          git commit -m "Actualizar link de Discord"
+          git pull --rebase origin "${GITHUB_REF_NAME}"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
